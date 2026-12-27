@@ -1036,7 +1036,8 @@ udp_bind(struct udp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
 
   /* Check if the pretend already is in use (on all lists) */
   for (ipcb = udp_pcbs; ipcb != NULL; ipcb = ipcb->next) {
-    if (ipcb->pretend_netif_idx == pcb->netif_idx) {
+    if ((ipcb->pretend_netif_idx != NETIF_NO_INDEX) &&
+        (ipcb->pretend_netif_idx == pcb->netif_idx)) {
       return ERR_USE;
     }
   }

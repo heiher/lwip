@@ -713,7 +713,8 @@ tcp_bind(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port)
   /* Check if the pretend already is in use (on all lists) */
   for (i = 0; i < NUM_TCP_PCB_LISTS; i++) {
     for (cpcb = *tcp_pcb_lists[i]; cpcb; cpcb = cpcb->next) {
-      if (cpcb->pretend_netif_idx == pcb->netif_idx)
+      if ((cpcb->pretend_netif_idx != NETIF_NO_INDEX) &&
+          (cpcb->pretend_netif_idx == pcb->netif_idx))
         return ERR_USE;
     }
   }
