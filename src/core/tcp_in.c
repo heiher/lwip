@@ -943,6 +943,27 @@ tcp_process(struct tcp_pcb *pcb)
           tcp_rexmit(pcb);
         }
       } else if (flags & TCP_ACK) {
+        /* Check sequence-number acceptability before completing the
+         * handshake or notifying the application. */
+        if (pcb->rcv_wnd == 0) {
+          /* Window cannot be 0 here, just drop the packet. */
+          LWIP_DEBUGF(TCP_DEBUG, ("TCP has zero rcv_wnd in SYN_RCVD.\n"));
+          return ERR_OK;
+        } else {
+          u32_t wnd_end = pcb->rcv_nxt + pcb->rcv_wnd - 1;
+          u32_t seq_end = seqno + tcplen - 1;
+
+          if (tcplen == 0) {
+            if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, wnd_end)) {
+              tcp_ack_now(pcb);
+              return ERR_OK;
+            }
+          } else if (!TCP_SEQ_BETWEEN(seqno, pcb->rcv_nxt, wnd_end) &&
+                     !TCP_SEQ_BETWEEN(seq_end, pcb->rcv_nxt, wnd_end)) {
+            tcp_ack_now(pcb);
+            return ERR_OK;
+          }
+        }
         /* expected ACK number? */
         if (TCP_SEQ_BETWEEN(ackno, pcb->lastack + 1, pcb->snd_nxt)) {
           pcb->state = ESTABLISHED;
@@ -1067,7 +1088,7 @@ tcp_process(struct tcp_pcb *pcb)
  * Called from tcp_receive()
  */
 static void
-tcp_oos_insert_segment(struct tcp_seg *cseg, struct tcp_seg *next)
+tcp_oos_insert_segment(struct tcp_pcb *pcb, struct tcp_seg *cseg, struct tcp_seg *next)
 {
   struct tcp_seg *old_seg;
 
@@ -1085,6 +1106,12 @@ tcp_oos_insert_segment(struct tcp_seg *cseg, struct tcp_seg *next)
                        (next->tcphdr->seqno + next->len))) {
       /* cseg with FIN already processed */
       if (TCPH_FLAGS(next->tcphdr) & TCP_FIN) {
+        /* Taking the FIN over puts it right after cseg. If cseg already
+           reaches the right edge of the receive window, that is past the
+           window: keep the FIN segment, and cseg is trimmed to it below. */
+        if (TCP_SEQ_GEQ(seqno + cseg->len, pcb->rcv_nxt + pcb->rcv_wnd)) {
+          break;
+        }
         TCPH_SET_FLAG(cseg->tcphdr, TCP_FIN);
       }
       old_seg = next;
@@ -1522,6 +1549,14 @@ tcp_receive(struct tcp_pcb *pcb)
               /* inseg cannot have FIN here (already processed above) */
               if ((TCPH_FLAGS(next->tcphdr) & TCP_FIN) != 0 &&
                   (TCPH_FLAGS(inseg.tcphdr) & TCP_SYN) == 0) {
+                /* Copying the FIN consumes one more sequence number. If inseg
+                   was already trimmed to fill the receive window, that extra
+                   byte would push tcplen past rcv_wnd and underflow the window
+                   update below. Leave the FIN segment on ooseq to be processed
+                   once the window has advanced. */
+                if (tcplen >= pcb->rcv_wnd) {
+                  break;
+                }
                 TCPH_SET_FLAG(inseg.tcphdr, TCP_FIN);
                 tcplen = TCP_TCPLEN(&inseg);
               }
@@ -1657,7 +1692,21 @@ tcp_receive(struct tcp_pcb *pcb)
         /* We get here if the incoming segment is out-of-sequence. */
 
 #if TCP_QUEUE_OOSEQ
-        /* We queue the segment on the ->ooseq queue. */
+        /* The segment start was checked against the receive window, but its
+         * right edge may still extend beyond it. Trim before queuing so that
+         * dequeuing the segment cannot consume more than the remaining window. */
+         right_wnd_edge = pcb->rcv_nxt + pcb->rcv_wnd - seqno;
+         if ((TCPH_FLAGS(inseg.tcphdr) & TCP_FIN) && (inseg.len >= right_wnd_edge)) {
+           /* FIN consumes one sequence number after the payload. */
+           TCPH_FLAGS_SET(inseg.tcphdr, TCPH_FLAGS(inseg.tcphdr) & ~(unsigned int)TCP_FIN);
+         }
+         if (inseg.len > right_wnd_edge) {
+           inseg.len = (u16_t)right_wnd_edge;
+           pbuf_realloc(inseg.p, inseg.len);
+         }
+         tcplen = TCP_TCPLEN(&inseg);
+
+         /* We queue the segment on the ->ooseq queue. */
         if (pcb->ooseq == NULL) {
           pcb->ooseq = tcp_seg_copy(&inseg);
 #if LWIP_TCP_SACK_OUT
@@ -1713,7 +1762,7 @@ tcp_receive(struct tcp_pcb *pcb)
                   } else {
                     pcb->ooseq = cseg;
                   }
-                  tcp_oos_insert_segment(cseg, next);
+                  tcp_oos_insert_segment(pcb, cseg, next);
                 }
                 break;
               } else {
@@ -1732,7 +1781,7 @@ tcp_receive(struct tcp_pcb *pcb)
                   struct tcp_seg *cseg = tcp_seg_copy(&inseg);
                   if (cseg != NULL) {
                     pcb->ooseq = cseg;
-                    tcp_oos_insert_segment(cseg, next);
+                    tcp_oos_insert_segment(pcb, cseg, next);
                   }
                   break;
                 }
@@ -1753,7 +1802,7 @@ tcp_receive(struct tcp_pcb *pcb)
                       pbuf_realloc(prev->p, prev->len);
                     }
                     prev->next = cseg;
-                    tcp_oos_insert_segment(cseg, next);
+                    tcp_oos_insert_segment(pcb, cseg, next);
                   }
                   break;
                 }
@@ -1892,7 +1941,7 @@ tcp_receive(struct tcp_pcb *pcb)
         /* We send the ACK packet after we've (potentially) dealt with SACKs,
            so they can be included in the acknowledgment. */
         tcp_send_empty_ack(pcb);
-      }
+      } 
     } else {
       /* The incoming segment is not within the window. */
       tcp_send_empty_ack(pcb);
@@ -1910,6 +1959,10 @@ static u8_t
 tcp_get_next_optbyte(void)
 {
   u16_t optidx = tcp_optidx++;
+  if (optidx >= tcphdr_optlen) {
+    /* Return 0 for any excess reads (like length fields) */
+    return LWIP_TCP_OPT_EOL;
+  }
   if ((tcphdr_opt2 == NULL) || (optidx < tcphdr_opt1len)) {
     u8_t *opts = (u8_t *)tcphdr + TCP_HLEN;
     return opts[optidx];
